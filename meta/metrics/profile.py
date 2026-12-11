@@ -18,7 +18,7 @@ def named_paths(values):
     return dict(v.split('=', 1) if '=' in v else (re.sub(r'\.nii(\.gz)?$', '', os.path.basename(v)), v) for v in values)
 
 
-def segment_profile(micro_map, labels, subject, bundle, voxelwise=False):
+def segment_profile(micro_map, labels, subject, bundle, roi, metric, voxelwise=False):
     # Mean of the non-zero map values in each mask label, and optionally every voxel value.
     means = {'segment': [], 'mean': []}
     voxels = {'segment': [], 'value': []}
@@ -32,8 +32,8 @@ def segment_profile(micro_map, labels, subject, bundle, voxelwise=False):
         if voxelwise:
             voxels['segment'].extend([label] * int(in_label.sum()))
             voxels['value'].extend(micro_map[in_label])
-    return (pd.DataFrame({'subjectID': subject, 'bundle': bundle, **means}),
-            pd.DataFrame({'subjectID': subject, 'bundle': bundle, **voxels}))
+    return (pd.DataFrame({'subjectID': subject, 'bundle': bundle, 'roi': roi, 'metric': metric, **means}),
+            pd.DataFrame({'subjectID': subject, 'bundle': bundle, 'roi': roi, 'metric': metric, **voxels}))
 
 
 ## Compute bundle features based on binary masks and microstructure maps
@@ -55,33 +55,32 @@ def volumetric_profile():
     if len(maps) < len(args.map) or len(masks) < len(args.mask):
         parser.error('--map and --mask names must be unique.')
 
-    # One unnamed map and mask keep the original file names; otherwise the map and mask names are added.
-    single = len(args.map) == len(args.mask) == 1 and '=' not in args.map[0] + args.mask[0]
-    def output_path(map_name, mask_name, kind, ext):
-        name = f'segments_{kind}' if single else f'{map_name}_segments_{kind}_{mask_name}'
-        return f'{args.output}/{args.subject}_{args.bundle}_{name}.{ext}'
-
     # Load each mask and map once; a failed map is reported after the others are profiled.
     mask_data = {name: nib.load(path).get_fdata() for name, path in masks.items()}
-    failed = []
+    mean_dfs, voxel_dfs, failed = [], [], []
     for map_name, map_path in maps.items():
         try:
             micro_map = nib.load(map_path).get_fdata()
             for mask_name, labels in mask_data.items():
-                mean_df, voxel_df = segment_profile(micro_map, labels, args.subject, args.bundle, args.voxelwise)
-                csv_path = output_path(map_name, mask_name, 'average', 'csv')
-                mean_df.to_csv(csv_path, index=False)
-                logging.info(f"Saved segment-wise mean features to {csv_path}")
+                mean_df, voxel_df = segment_profile(micro_map, labels, args.subject, args.bundle, mask_name, map_name, args.voxelwise)
+                mean_dfs.append(mean_df)
                 if args.voxelwise:
-                    hdf5_path = output_path(map_name, mask_name, 'voxelwise', 'h5')
-                    voxel_df.to_hdf(hdf5_path, key='df', mode='w', complevel=9)
-                    logging.info(f"Saved voxel-wise features to {hdf5_path}")
+                    voxel_dfs.append(voxel_df)
         except Exception as e:
             logging.error(f'An error occurred while processing {map_path}: {str(e)}')
             failed.append(map_name)
 
     if failed:
         sys.exit(f"Failed to profile map(s): {', '.join(failed)}")
+
+    os.makedirs(args.output, exist_ok=True)
+    csv_path = f'{args.output}/{args.subject}_{args.bundle}_segments_average.csv'
+    pd.concat(mean_dfs, ignore_index=True).to_csv(csv_path, index=False)
+    logging.info(f"Saved segment-wise mean features to {csv_path}")
+    if args.voxelwise:
+        hdf5_path = f'{args.output}/{args.subject}_{args.bundle}_segments_voxelwise.h5'
+        pd.concat(voxel_dfs, ignore_index=True).to_hdf(hdf5_path, key='df', mode='w', complevel=9)
+        logging.info(f"Saved voxel-wise features to {hdf5_path}")
 
 
 def streamlines_profile():
